@@ -1,34 +1,13 @@
-# Declaração de Faturamento – ÍCONA
-
-Aplicativo desktop em Python (CustomTkinter) que lê uma planilha Excel de faturamento e gera a declaração de faturamento em PDF.
-
 ## Funcionalidades
 
-- Leitura de planilhas Excel (`.xlsx` / `.xlsm`), usando a primeira aba
-- Inclusão de novo faturamento direto pelo app, com backup automático
+- Leitura de planilhas Excel
+- Inclusão de novo faturamento direto pelo programa, com backup automático
 - Períodos de declaração: últimos 12 meses, últimos 24 meses ou ano corrente
 - PDF com tabela de faturamento, município/data e assinaturas
-- Para 24 meses, duas tabelas lado a lado, com subtotais e total geral
-- Diagnóstico detalhado em caso de mês duplicado ou inválido
-
-## Requisitos
-
-- Python 3.10 ou superior
-- Dependências:
-
-```bash
-pip install customtkinter openpyxl reportlab
-```
-
-## Como executar
-
-```bash
-python app.py
-```
 
 ## Estrutura da planilha
 
-O app usa a **primeira aba** do arquivo.
+O programa usa a **primeira aba** do arquivo.
 
 | Célula | Conteúdo | Obrigatório |
 |--------|----------|-------------|
@@ -58,29 +37,13 @@ O app usa a **primeira aba** do arquivo.
 
 ## Assinaturas no PDF
 
-- **Com dados do sócio (A4 a A6):** assinatura da contadora à esquerda e do sócio à direita.
-- **Sem dados do sócio:** apenas a assinatura da contadora, centralizada.
+- **Com dados do sócio (A4 a A6):** assinatura da Amanda à esquerda e do sócio à direita.
+- **Sem dados do sócio:** apenas a assinatura da Amanda, centralizada.
 
 ## Comportamentos importantes
 
 - Antes de cada inclusão, o app salva um backup em `Backups_Faturamento`, na pasta da planilha.
 - A leitura é interrompida se houver mês duplicado ou inválido, e a mensagem indica as células envolvidas.
-- Fórmulas sem resultado salvo geram erro. Abra a planilha no Excel, recalcule e salve.
 - O PDF só é gerado se não faltar nenhum mês do período escolhido.
 
-## Gerar executável (opcional)
 
-```bash
-pip install pyinstaller
-pyinstaller --onefile --windowed app.py
-```
-
-O executável será criado na pasta `dist/`.
-
-## Estrutura do projeto
-
-```text
-.
-├── app.py
-└── README.md
-```
