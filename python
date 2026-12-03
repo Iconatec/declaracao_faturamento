@@ -1,0 +1,1242 @@
+import os
+import re
+import shutil
+from copy import copy
+from pathlib import Path
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from tkinter import filedialog, messagebox
+from xml.sax.saxutils import escape
+
+import customtkinter as ctk
+from openpyxl import load_workbook
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.pdfbase.pdfmetrics import stringWidth
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
+
+
+BORDO, STONE, CANVA = "#531B25", "#636467", "#E6E7E8"
+MESES = ("jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez")
+EXTENSO = (
+    "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+    "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
+)
+ALTURA_LINHA_BASE = 22.0
+FATOR_ALTURA_LINHA = 0.80
+ALTURA_LINHA_PDF = ALTURA_LINHA_BASE * FATOR_ALTURA_LINHA
+
+
+def exibir_mes(d):
+    return f"{MESES[d.month - 1]}/{d.year}"
+
+
+def numero(v, casas=2):
+    return f"{v:,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def soma(registros):
+    return sum((r["valor"] for r in registros), Decimal("0"))
+
+
+def ler_mes(v):
+    if isinstance(v, (date, datetime)):
+        return date(v.year, v.month, 1)
+
+    texto = str(v or "").strip().lower()
+    partes = texto.split("/")
+
+    try:
+        if len(partes) != 2 or not re.fullmatch(r"\d{4}", partes[1]):
+            raise ValueError()
+
+        mes_texto = partes[0].strip().rstrip(".")
+
+        if mes_texto.isdigit():
+            mes = int(mes_texto)
+        else:
+            mes = MESES.index(mes_texto) + 1
+
+        if not 1 <= mes <= 12:
+            raise ValueError()
+
+        return date(int(partes[1]), mes, 1)
+
+    except ValueError:
+        raise ValueError("Informe o mês como 09/2026 ou set/2026.")
+
+
+def ler_valor(s):
+    texto = str(s or "").replace("R$", "").replace(" ", "").strip()
+
+    if "," in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+
+    try:
+        valor = Decimal(texto)
+
+        if not valor.is_finite() or valor < 0:
+            raise ValueError()
+
+        return valor.quantize(Decimal("0.01"))
+
+    except (ValueError, InvalidOperation):
+        raise ValueError("Informe reais completos. Ex.: 11.580.795,25.")
+
+
+def normalizar_texto(texto):
+    texto = str(texto or "").strip().lower()
+
+    substituicoes = {
+        "á": "a", "à": "a", "ã": "a", "â": "a",
+        "é": "e", "ê": "e",
+        "í": "i",
+        "ó": "o", "ô": "o", "õ": "o",
+        "ú": "u",
+        "ç": "c"
+    }
+
+    for original, substituto in substituicoes.items():
+        texto = texto.replace(original, substituto)
+
+    return texto
+
+
+def localizar(ws):
+    inicio = None
+    total = None
+
+    for linha in range(1, ws.max_row + 1):
+        valor = ws.cell(linha, 2).value
+        texto = normalizar_texto(valor)
+
+        if texto == "total":
+            total = linha
+            break
+
+        if isinstance(valor, (date, datetime)):
+            if inicio is None:
+                inicio = linha
+            continue
+
+        if isinstance(valor, str):
+            partes = texto.split("/")
+
+            if len(partes) == 2 and partes[1].strip().isdigit():
+                mes_texto = partes[0].strip().rstrip(".")
+
+                if mes_texto.isdigit() or mes_texto in MESES:
+                    if inicio is None:
+                        inicio = linha
+
+    if inicio is None or total is None or total <= inicio:
+        raise ValueError(
+            "Não foi possível localizar a tabela de faturamento.\n\n"
+            "A tabela deve conter os meses na coluna B e a palavra 'Total' "
+            "na coluna B, logo abaixo da última linha de faturamento."
+        )
+
+    return inicio, total
+
+
+def descrever_celula(original, lida):
+    valor = lida.value
+
+    if isinstance(valor, (date, datetime)):
+        legivel = valor.strftime("%d/%m/%Y")
+    else:
+        legivel = repr(valor)
+
+    linhas = [
+        f"Célula: {original.coordinate}",
+        f"Valor lido: {legivel}",
+        f"Tipo lido: {type(valor).__name__}",
+        f"Formato Excel: {original.number_format}"
+    ]
+
+    if original.data_type == "f":
+        linhas.append(f"Fórmula original: {original.value}")
+    else:
+        linhas.append(f"Conteúdo original: {original.value!r}")
+
+    return "\n".join(linhas)
+
+
+def erro_duplicado(caminho, inicio, total, mes, primeira, segunda):
+    return (
+        f"Mês duplicado: {exibir_mes(mes)}\n\n"
+        f"Arquivo: {Path(caminho).resolve()}\n"
+        f"Tabela vertical: B{inicio + 1}:C{total - 1}\n\n"
+        f"PRIMEIRA OCORRÊNCIA\n{primeira}\n\n"
+        f"SEGUNDA OCORRÊNCIA\n{segunda}\n\n"
+        "A leitura foi interrompida. Nenhuma célula foi alterada.\n"
+        "Confira as duas células indicadas, inclusive linhas ocultas."
+    )
+
+
+def ler_planilha(caminho):
+    valores = load_workbook(caminho, data_only=True)
+    formulas = None
+
+    try:
+        formulas = load_workbook(caminho, data_only=False)
+
+        if not valores.sheetnames:
+            raise ValueError("A planilha não possui abas.")
+
+        nome_aba = valores.sheetnames[0]
+        ws = valores[nome_aba]
+        wf = formulas[nome_aba]
+
+        mapa = (
+            ("empresa", "A1"),
+            ("cnpj", "A2"),
+            ("endereco", "A3"),
+            ("nome", "A4"),
+            ("cargo", "A5"),
+            ("cpf", "A6")
+        )
+
+        dados = {
+            chave: str(ws[celula].value if ws[celula].value is not None else "").strip()
+            for chave, celula in mapa
+        }
+
+        if not all(dados[chave] for chave in ("empresa", "cnpj", "endereco")):
+            raise ValueError(
+                "Preencha A1 com a razão social, A2 com o CNPJ e A3 com o endereço."
+            )
+
+        inicio, total = localizar(wf)
+        registros = []
+        meses = {}
+
+        for linha in range(inicio + 1, total):
+            original_mes = wf.cell(linha, 2)
+            original_valor = wf.cell(linha, 3)
+
+            if original_mes.value is None and original_valor.value is None:
+                continue
+
+            lida_mes = ws.cell(linha, 2)
+            detalhe = descrever_celula(original_mes, lida_mes)
+
+            try:
+                mes = ler_mes(lida_mes.value)
+            except ValueError:
+                raise ValueError(
+                    f"Mês inválido.\n"
+                    f"Arquivo: {caminho}\n"
+                    f"Aba: {nome_aba}\n\n"
+                    f"{detalhe}"
+                )
+
+            if mes in meses:
+                raise ValueError(
+                    erro_duplicado(
+                        caminho,
+                        inicio,
+                        total,
+                        mes,
+                        meses[mes],
+                        detalhe
+                    )
+                )
+
+            meses[mes] = detalhe
+
+            celula = ws.cell(linha, 3)
+
+            if original_valor.data_type == "f" and celula.value is None:
+                raise ValueError(
+                    f"Fórmula sem resultado em {original_valor.coordinate}.\n"
+                    f"Fórmula: {original_valor.value}\n"
+                    "Abra no Excel, recalcule e salve."
+                )
+
+            if celula.value is None or celula.data_type == "e":
+                raise ValueError(
+                    f"Valor vazio ou erro do Excel em {celula.coordinate}."
+                )
+
+            try:
+                valor = Decimal(str(celula.value))
+
+                if not valor.is_finite():
+                    raise ValueError()
+
+            except (ValueError, InvalidOperation):
+                raise ValueError(
+                    f"Valor inválido em {celula.coordinate}: {celula.value!r}."
+                )
+
+            registros.append({
+                "data": mes,
+                "valor": valor,
+                "formula": original_valor.data_type == "f"
+            })
+
+        return dados, sorted(registros, key=lambda registro: registro["data"])
+
+    finally:
+        valores.close()
+
+        if formulas is not None:
+            formulas.close()
+
+
+def formatar_cpf(texto):
+    texto = re.sub(r"^CPF\s*:?\s*", "", str(texto or "").strip(), flags=re.IGNORECASE)
+
+    if not re.fullmatch(r"(?:\d{11}|\d{3}\.\d{3}\.\d{3}-\d{2})", texto):
+        raise ValueError(
+            "CPF inválido em A6. Use 11 dígitos ou 000.000.000-00. "
+            "Salve como texto para preservar zeros iniciais."
+        )
+
+    digitos = re.sub(r"\D", "", texto)
+
+    return f"{digitos[:3]}.{digitos[3:6]}.{digitos[6:9]}-{digitos[9:]}"
+
+
+def criar_tabela(registros, largura_maxima, subtotal=False):
+    linhas = [["Mês", "Faturamento (R$)"]]
+    linhas.extend([
+        [exibir_mes(registro["data"]), numero(registro["valor"])]
+        for registro in registros
+    ])
+    linhas.append([
+        "SUBTOTAL" if subtotal else "TOTAL",
+        numero(soma(registros))
+    ])
+
+    tamanho = 10.0
+
+    while True:
+        larguras = []
+
+        for coluna in (0, 1):
+            largura = max(
+                stringWidth(
+                    str(linha[coluna]),
+                    "Helvetica-Bold" if indice in (0, len(linhas) - 1) else "Helvetica",
+                    tamanho
+                )
+                for indice, linha in enumerate(linhas)
+            ) + 18
+
+            larguras.append(largura)
+
+        if sum(larguras) <= largura_maxima or tamanho <= 7:
+            break
+
+        tamanho -= 0.25
+
+    if sum(larguras) > largura_maxima:
+        raise ValueError("Conteúdo muito largo para a tabela do PDF.")
+
+    tabela = Table(
+        linhas,
+        colWidths=larguras,
+        rowHeights=[ALTURA_LINHA_PDF] * len(linhas),
+        repeatRows=1,
+        hAlign="CENTER"
+    )
+
+    tabela.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(BORDO)),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), tamanho),
+        ("LEADING", (0, 0), (-1, -1), tamanho + 2),
+        ("ALIGN", (0, 0), (0, -1), "LEFT"),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor(STONE)),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor(CANVA)]),
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor(CANVA)),
+        ("TEXTCOLOR", (0, -1), (-1, -1), colors.HexColor(BORDO)),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+    ]))
+
+    return tabela
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+
+        self.title("ÍCONA — Declaração de Faturamento")
+        self.geometry("980x850")
+        self.minsize(820, 700)
+        self.configure(fg_color=CANVA)
+
+        self.caminho = None
+        self.dados = {}
+        self.registros = []
+
+        topo = ctk.CTkFrame(self, fg_color=BORDO, corner_radius=0)
+        topo.pack(fill="x")
+
+        ctk.CTkLabel(
+            topo,
+            text="DECLARAÇÃO DE FATURAMENTO",
+            text_color="white",
+            font=ctk.CTkFont(size=22, weight="bold")
+        ).pack(pady=(18, 6))
+
+        self.empresa = ctk.CTkLabel(
+            topo,
+            text="Selecione uma planilha para iniciar",
+            text_color=CANVA,
+            wraplength=780
+        )
+        self.empresa.pack(pady=(0, 18))
+
+        self.corpo = ctk.CTkScrollableFrame(self, fg_color=CANVA)
+        self.corpo.pack(fill="both", expand=True, padx=16, pady=16)
+
+        painel = self.painel("Planilha de faturamento")
+
+        self.arquivo = ctk.CTkLabel(
+            painel,
+            text="Nenhum arquivo selecionado",
+            text_color=STONE,
+            wraplength=780
+        )
+        self.arquivo.pack(anchor="w", padx=20)
+
+        self.botao(painel, "Selecionar planilha", self.selecionar).pack(
+            anchor="w",
+            padx=20,
+            pady=12
+        )
+
+        painel = self.painel("Incluir novo faturamento")
+
+        ctk.CTkLabel(
+            painel,
+            text="Informe o valor completo em reais. Planilha e PDF usam reais, sem conversão de unidade.",
+            text_color=STONE,
+            wraplength=780
+        ).pack(anchor="w", padx=20, pady=(0, 10))
+
+        linha = ctk.CTkFrame(painel, fg_color="transparent")
+        linha.pack(fill="x", padx=20, pady=(0, 12))
+
+        self.mes = ctk.CTkEntry(
+            linha,
+            placeholder_text="set/2026",
+            width=140
+        )
+        self.mes.pack(side="left", padx=(0, 12))
+
+        self.valor = ctk.CTkEntry(
+            linha,
+            placeholder_text="Ex.: 11.580.795,25",
+            width=240
+        )
+        self.valor.pack(side="left", padx=(0, 12))
+
+        self.botao(linha, "Incluir faturamento", self.incluir).pack(side="left")
+
+        self.historico = ctk.CTkLabel(
+            painel,
+            text="Tabela vertical: mês em B; valor completo em reais em C.",
+            text_color=STONE
+        )
+        self.historico.pack(anchor="w", padx=20, pady=(0, 12))
+
+        painel = self.painel("Período da declaração")
+
+        self.periodo = ctk.StringVar(value="Últimos 12 meses")
+
+        for opcao in ("Últimos 12 meses", "Últimos 24 meses", "Ano corrente"):
+            ctk.CTkRadioButton(
+                painel,
+                text=opcao,
+                value=opcao,
+                variable=self.periodo,
+                fg_color=BORDO,
+                hover_color=BORDO,
+                command=self.resumir
+            ).pack(anchor="w", padx=20, pady=5)
+
+        self.resumo = ctk.CTkLabel(
+            painel,
+            text="Selecione uma planilha.",
+            text_color=STONE,
+            justify="left",
+            wraplength=780
+        )
+        self.resumo.pack(anchor="w", padx=20, pady=12)
+
+        painel = self.painel("Município e data da declaração")
+
+        self.municipio = self.campo(painel, "Município", "Ex.: Curitiba")
+
+        self.tipo_data = ctk.StringVar(value="Data atual")
+
+        for opcao in ("Data atual", "Outra data"):
+            ctk.CTkRadioButton(
+                painel,
+                text=opcao,
+                value=opcao,
+                variable=self.tipo_data,
+                fg_color=BORDO,
+                command=self.atualizar_data
+            ).pack(anchor="w", padx=20, pady=5)
+
+        self.data_manual = self.campo(
+            painel,
+            "Outra data (DD/MM/AAAA)",
+            "Ex.: 03/11/2026"
+        )
+        self.data_manual.insert(0, date.today().strftime("%d/%m/%Y"))
+
+        self.atualizar_data()
+
+        self.botao(
+            self.corpo,
+            "Gerar faturamento em PDF",
+            self.gerar_pdf,
+            height=40
+        ).pack(anchor="w", padx=20, pady=(0, 20))
+
+    def painel(self, titulo):
+        painel = ctk.CTkFrame(
+            self.corpo,
+            fg_color="white",
+            corner_radius=12
+        )
+        painel.pack(fill="x", padx=6, pady=(0, 16))
+
+        ctk.CTkLabel(
+            painel,
+            text=titulo,
+            text_color=BORDO,
+            font=ctk.CTkFont(size=17, weight="bold")
+        ).pack(anchor="w", padx=20, pady=(16, 12))
+
+        return painel
+
+    def campo(self, pai, titulo, exemplo):
+        ctk.CTkLabel(
+            pai,
+            text=titulo,
+            text_color=STONE
+        ).pack(anchor="w", padx=20)
+
+        entrada = ctk.CTkEntry(pai, placeholder_text=exemplo)
+        entrada.pack(fill="x", padx=20, pady=(3, 12))
+
+        return entrada
+
+    def botao(self, pai, texto, comando, **kwargs):
+        return ctk.CTkButton(
+            pai,
+            text=texto,
+            command=comando,
+            fg_color=BORDO,
+            hover_color="#3F141C",
+            **kwargs
+        )
+
+    def atualizar_data(self):
+        self.data_manual.configure(
+            state="normal" if self.tipo_data.get() == "Outra data" else "disabled"
+        )
+
+    def mostrar_diagnostico(self, texto):
+        janela = ctk.CTkToplevel(self)
+        janela.title("Diagnóstico da leitura da planilha")
+        janela.geometry("780x650")
+        janela.minsize(650, 450)
+        janela.transient(self)
+        janela.configure(fg_color=CANVA)
+
+        ctk.CTkLabel(
+            janela,
+            text="Não foi possível carregar a planilha",
+            text_color=BORDO,
+            font=ctk.CTkFont(size=18, weight="bold")
+        ).pack(padx=20, pady=16)
+
+        caixa = ctk.CTkTextbox(
+            janela,
+            wrap="word",
+            font=ctk.CTkFont(size=13)
+        )
+        caixa.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        caixa.insert("1.0", texto)
+        caixa.configure(state="disabled")
+
+        botoes = ctk.CTkFrame(janela, fg_color="transparent")
+        botoes.pack(fill="x", padx=20, pady=(0, 16))
+
+        def copiar():
+            self.clipboard_clear()
+            self.clipboard_append(texto)
+
+        self.botao(botoes, "Copiar diagnóstico", copiar).pack(side="left")
+        self.botao(botoes, "Fechar", janela.destroy).pack(side="right")
+
+        janela.after(
+            100,
+            lambda: janela.grab_set() if janela.winfo_exists() else None
+        )
+
+    def selecionar(self):
+        caminho = filedialog.askopenfilename(
+            parent=self,
+            filetypes=[("Planilhas Excel", "*.xlsx *.xlsm")]
+        )
+
+        if not caminho:
+            return
+
+        try:
+            dados, registros = ler_planilha(caminho)
+        except Exception as erro:
+            self.mostrar_diagnostico(str(erro))
+            return
+
+        if not messagebox.askyesno(
+            "Unidade dos valores",
+            "Esta versão trabalha somente com valores completos em reais.\n\n"
+            "Os valores da coluna C da tabela vertical já estão em reais completos, "
+            "sem divisão por 1.000?\n\n"
+            "Se ainda estiverem em milhares, clique em Não e ajuste uma cópia da planilha "
+            "antes de continuar.",
+            parent=self
+        ):
+            return
+
+        self.caminho = caminho
+        self.dados = dados
+        self.registros = registros
+
+        self.arquivo.configure(text=caminho)
+        self.empresa.configure(
+            text=f"{dados['empresa']} • CNPJ {dados['cnpj']}"
+        )
+
+        self.sugerir_mes()
+        self.resumir()
+
+    def sugerir_mes(self):
+        proximo = date.today().replace(day=1)
+
+        if self.registros:
+            ultimo = self.registros[-1]["data"]
+            indice = ultimo.year * 12 + ultimo.month
+            proximo = date(indice // 12, indice % 12 + 1, 1)
+
+        self.mes.delete(0, "end")
+        self.mes.insert(0, exibir_mes(proximo))
+
+    def incluir(self):
+        if not self.caminho:
+            messagebox.showwarning(
+                "Atenção",
+                "Selecione uma planilha.",
+                parent=self
+            )
+            return
+
+        try:
+            mes = ler_mes(self.mes.get())
+            valor = ler_valor(self.valor.get())
+        except ValueError as erro:
+            messagebox.showwarning("Dados inválidos", str(erro), parent=self)
+            return
+
+        existente = next(
+            (
+                registro
+                for registro in self.registros
+                if registro["data"] == mes
+            ),
+            None
+        )
+
+        if not messagebox.askyesno(
+            "Confirmar",
+            f"Incluir {exibir_mes(mes)}\nValor: R$ {numero(valor)}",
+            parent=self
+        ):
+            return
+
+        try:
+            backup = self.salvar(mes, valor)
+        except Exception as erro:
+            messagebox.showerror("Erro ao salvar", str(erro), parent=self)
+            return
+
+        if existente:
+            existente.update(valor=valor, formula=False)
+        else:
+            self.registros.append({
+                "data": mes,
+                "valor": valor,
+                "formula": False
+            })
+
+        self.registros.sort(key=lambda registro: registro["data"])
+        self.valor.delete(0, "end")
+        self.sugerir_mes()
+        self.resumir()
+
+        messagebox.showinfo(
+            "Salvo",
+            f"Faturamento salvo em reais completos.\n"
+            f"Backup: {backup}\n\n"
+            "Se houver fórmulas, recalcule e salve no Excel antes de carregar novamente."
+        )
+
+    def salvar(self, mes, valor):
+        caminho = Path(self.caminho)
+        wb = load_workbook(
+            caminho,
+            data_only=False,
+            keep_vba=caminho.suffix.lower() == ".xlsm"
+        )
+
+        try:
+            ws = wb[wb.sheetnames[0]]
+
+            inicio, total = localizar(ws)
+
+            linhas = [
+                (linha, ler_mes(ws.cell(linha, 2).value))
+                for linha in range(inicio + 1, total)
+                if ws.cell(linha, 2).value is not None
+            ]
+
+            datas = [data for _, data in linhas]
+
+            if datas != sorted(datas) or len(set(datas)) != len(datas):
+                raise ValueError(
+                    "A tabela deve estar em ordem cronológica e sem meses duplicados."
+                )
+
+            existente = next(
+                (
+                    linha
+                    for linha, data in linhas
+                    if data == mes
+                ),
+                None
+            )
+
+            destino = (
+                existente
+                if existente is not None
+                else next(
+                    (
+                        linha
+                        for linha, data in linhas
+                        if data > mes
+                    ),
+                    total
+                )
+            )
+
+            if existente is None:
+                if any(
+                    ws.cell(total + 1, coluna).value is not None
+                    for coluna in (2, 3)
+                ):
+                    raise ValueError(
+                        "Deixe uma linha livre nas colunas B e C logo abaixo do Total."
+                    )
+
+                for intervalo in ws.merged_cells.ranges:
+                    if (
+                        intervalo.min_col <= 3
+                        and intervalo.max_col >= 2
+                        and intervalo.min_row <= total + 1
+                        and intervalo.max_row >= destino
+                    ):
+                        raise ValueError(
+                            "Desfaça as células mescladas na área de inclusão."
+                        )
+
+            pasta = caminho.parent / "Backups_Faturamento"
+            pasta.mkdir(exist_ok=True)
+
+            backup = pasta / (
+                f"{caminho.stem}_"
+                f"{datetime.now():%Y%m%d_%H%M%S_%f}"
+                f"{caminho.suffix}"
+            )
+
+            shutil.copy2(caminho, backup)
+
+            if existente is None:
+                for linha in range(total, destino - 1, -1):
+                    for coluna in (2, 3):
+                        origem = ws.cell(linha, coluna)
+                        alvo = ws.cell(linha + 1, coluna)
+
+                        alvo.value = origem.value
+                        alvo._style = copy(origem._style)
+                        alvo.comment = copy(origem.comment)
+                        alvo.hyperlink = copy(origem.hyperlink)
+
+                modelo = next(
+                    (
+                        linha
+                        for linha, _ in linhas
+                        if linha < destino
+                    ),
+                    None
+                )
+
+                if modelo is None and linhas:
+                    modelo = destino + 1
+
+                for coluna in (2, 3):
+                    alvo = ws.cell(destino, coluna)
+                    alvo.value = None
+                    alvo.comment = None
+                    alvo.hyperlink = None
+
+                    if modelo is not None:
+                        alvo._style = copy(ws.cell(modelo, coluna)._style)
+
+                total += 1
+
+            ws.cell(destino, 2, mes)
+            ws.cell(destino, 3, float(valor))
+
+            for linha in range(inicio + 1, total):
+                celula = ws.cell(linha, 2)
+
+                if celula.value is not None:
+                    celula.value = ler_mes(celula.value)
+                    celula.number_format = "[$-pt-BR]mmm/yyyy"
+                    ws.cell(linha, 3).number_format = "#,##0.00"
+
+            valores = {
+                registro["data"]: registro["valor"]
+                for registro in self.registros
+            }
+            valores[mes] = valor
+
+            celula_total = ws.cell(total, 3)
+            celula_total.value = float(
+                sum(valores.values(), Decimal("0"))
+            )
+            celula_total.number_format = "#,##0.00"
+
+            for linha in ws.iter_rows():
+                for celula in linha:
+                    if (
+                        isinstance(celula.value, str)
+                        and not celula.value.startswith("=")
+                    ):
+                        celula.value = re.sub(
+                            r"em (?:milhares|milhões) de reais",
+                            "em reais",
+                            celula.value,
+                            flags=re.IGNORECASE
+                        )
+
+            if wb.calculation is not None:
+                wb.calculation.fullCalcOnLoad = True
+                wb.calculation.forceFullCalc = True
+
+            wb.save(caminho)
+
+            return str(backup)
+
+        except PermissionError:
+            raise PermissionError(
+                "Feche a planilha no Excel e verifique as permissões da pasta."
+            )
+
+        finally:
+            wb.close()
+
+    def selecionar_registros(self):
+        if not self.registros:
+            return [], []
+
+        fim = self.registros[-1]["data"]
+
+        if self.periodo.get() == "Ano corrente":
+            inicio = date(date.today().year, 1, 1)
+            fim = min(fim, date.today().replace(day=1))
+
+            if fim < inicio:
+                return [], []
+        else:
+            quantidade = (
+                12
+                if self.periodo.get() == "Últimos 12 meses"
+                else 24
+            )
+
+            indice = fim.year * 12 + fim.month - quantidade
+            inicio = date(indice // 12, indice % 12 + 1, 1)
+
+        registros = [
+            registro
+            for registro in self.registros
+            if inicio <= registro["data"] <= fim
+        ]
+
+        presentes = {registro["data"] for registro in registros}
+        faltantes = []
+
+        for indice in range(
+            inicio.year * 12 + inicio.month - 1,
+            fim.year * 12 + fim.month
+        ):
+            mes = date(indice // 12, indice % 12 + 1, 1)
+
+            if mes not in presentes:
+                faltantes.append(exibir_mes(mes))
+
+        return registros, faltantes
+
+    def resumir(self):
+        if self.registros:
+            self.historico.configure(
+                text=(
+                    f"Histórico: {exibir_mes(self.registros[0]['data'])} "
+                    f"a {exibir_mes(self.registros[-1]['data'])} — "
+                    f"{len(self.registros)} meses"
+                )
+            )
+
+        registros, faltantes = self.selecionar_registros()
+
+        texto = "Não existem dados para o período selecionado."
+
+        if registros:
+            texto = (
+                f"Período: {exibir_mes(registros[0]['data'])} "
+                f"a {exibir_mes(registros[-1]['data'])}\n"
+                f"Meses: {len(registros)}\n"
+                f"Total: R$ {numero(soma(registros))}"
+            )
+
+            if faltantes:
+                texto += "\nMeses ausentes: " + ", ".join(faltantes)
+
+        self.resumo.configure(text=texto)
+
+    def dados_emissao(self):
+        municipio = self.municipio.get().strip()
+
+        if not municipio:
+            raise ValueError("Informe o município.")
+
+        socio = None
+
+        if all(
+            self.dados.get(chave)
+            for chave in ("nome", "cargo", "cpf")
+        ):
+            socio = {
+                "nome": self.dados["nome"],
+                "cargo": self.dados["cargo"],
+                "cpf": formatar_cpf(self.dados["cpf"])
+            }
+
+        if self.tipo_data.get() == "Data atual":
+            data_emissao = date.today()
+        else:
+            entrada = self.data_manual.get().strip()
+
+            if not re.fullmatch(r"\d{2}/\d{2}/\d{4}", entrada):
+                raise ValueError("Informe a outra data no formato DD/MM/AAAA.")
+
+            try:
+                data_emissao = datetime.strptime(entrada, "%d/%m/%Y").date()
+            except ValueError:
+                raise ValueError("A data informada não é válida.")
+
+        return {
+            "municipio": municipio,
+            "data": data_emissao,
+            "socio": socio
+        }
+
+    def gerar_pdf(self):
+        if not self.caminho:
+            messagebox.showwarning(
+                "Atenção",
+                "Selecione uma planilha.",
+                parent=self
+            )
+            return
+
+        registros, faltantes = self.selecionar_registros()
+
+        if not registros or faltantes:
+            texto = (
+                "Sem dados para o período."
+                if not registros
+                else "Meses ausentes:\n" + ", ".join(faltantes)
+            )
+
+            messagebox.showwarning(
+                "Período indisponível",
+                texto,
+                parent=self
+            )
+            return
+
+        try:
+            emissao = self.dados_emissao()
+        except ValueError as erro:
+            messagebox.showwarning(
+                "Dados da declaração",
+                str(erro),
+                parent=self
+            )
+            return
+
+        caminho = filedialog.asksaveasfilename(
+            parent=self,
+            initialdir=os.path.dirname(self.caminho),
+            initialfile=(
+                f"Declaracao_Faturamento_"
+                f"{datetime.now():%Y%m%d_%H%M%S}.pdf"
+            ),
+            defaultextension=".pdf",
+            filetypes=[("Arquivo PDF", "*.pdf")]
+        )
+
+        if not caminho:
+            return
+
+        try:
+            self.criar_pdf(caminho, registros, emissao)
+        except Exception as erro:
+            messagebox.showerror(
+                "Erro ao gerar PDF",
+                str(erro),
+                parent=self
+            )
+            return
+
+        messagebox.showinfo(
+            "PDF gerado",
+            f"Declaração salva:\n{caminho}"
+        )
+
+    def criar_pdf(self, caminho, registros, emissao):
+        documento = SimpleDocTemplate(
+            caminho,
+            pagesize=A4,
+            leftMargin=2 * cm,
+            rightMargin=2 * cm,
+            topMargin=1.8 * cm,
+            bottomMargin=1.8 * cm,
+            title="Declaração de Faturamento"
+        )
+
+        estilos = getSampleStyleSheet()
+
+        titulo = ParagraphStyle(
+            "TituloDeclaracao",
+            parent=estilos["Title"],
+            fontSize=16,
+            textColor=colors.HexColor(BORDO),
+            spaceAfter=18
+        )
+
+        texto = ParagraphStyle(
+            "TextoDeclaracao",
+            parent=estilos["Normal"],
+            fontSize=11,
+            leading=16,
+            alignment=4
+        )
+
+        local = ParagraphStyle(
+            "LocalData",
+            parent=estilos["Normal"],
+            fontSize=11,
+            leading=16,
+            alignment=2
+        )
+
+        assinatura = ParagraphStyle(
+            "Assinatura",
+            parent=estilos["Normal"],
+            fontSize=9.5,
+            leading=14,
+            alignment=1
+        )
+
+        geral = ParagraphStyle(
+            "TotalGeral",
+            parent=estilos["Normal"],
+            fontSize=11,
+            leading=16,
+            alignment=1,
+            textColor=colors.HexColor(BORDO)
+        )
+
+        periodo = self.periodo.get()
+
+        if periodo == "Últimos 12 meses":
+            descricao = "nos últimos 12 meses"
+        elif periodo == "Últimos 24 meses":
+            descricao = "nos últimos 24 meses"
+        else:
+            descricao = f"no ano corrente de {date.today().year}"
+
+        empresa = escape(self.dados["empresa"])
+        cnpj = escape(self.dados["cnpj"])
+        endereco = escape(self.dados["endereco"])
+
+        elementos = [
+            Paragraph("DECLARAÇÃO DE FATURAMENTO", titulo),
+            Paragraph(
+                f"Declaramos para os devidos fins, que a Empresa <b>{empresa}</b>, "
+                f"situada na {endereco}, com CNPJ sob nº {cnpj}, teve o seguinte "
+                f"faturamento fiscal auferido {descricao}, conforme relacionamos abaixo:",
+                texto
+            ),
+            Spacer(1, 0.6 * cm)
+        ]
+
+        if periodo == "Últimos 24 meses":
+            if len(registros) != 24:
+                raise ValueError(
+                    "É necessário ter os 24 meses completos para emitir duas tabelas."
+                )
+
+            espaco = 0.6 * cm
+            largura = (documento.width - espaco) / 2
+
+            conjunto = Table(
+                [
+                    [
+                        criar_tabela(registros[:12], largura, True),
+                        "",
+                        criar_tabela(registros[12:], largura, True)
+                    ]
+                ],
+                colWidths=[largura, espaco, largura],
+                hAlign="CENTER"
+            )
+
+            conjunto.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]))
+
+            elementos.append(
+                KeepTogether([
+                    conjunto,
+                    Spacer(1, 0.35 * cm),
+                    Paragraph(
+                        f"<b>TOTAL GERAL DOS 24 MESES: "
+                        f"R$ {numero(soma(registros))}</b>",
+                        geral
+                    )
+                ])
+            )
+        else:
+            elementos.append(
+                criar_tabela(registros, documento.width)
+            )
+
+        data_emissao = emissao["data"]
+
+        local_data = (
+            f"{escape(emissao['municipio'])}, "
+            f"{data_emissao.day:02d} de "
+            f"{EXTENSO[data_emissao.month - 1]} de "
+            f"{data_emissao.year}"
+        )
+
+        amanda = Paragraph(
+            "<b>AMANDA B W CAMARGO</b><br/>"
+            "CONTADORA<br/>"
+            "CPF: 071.168.129-54<br/>"
+            "CRC - 072117/O-3 PR",
+            assinatura
+        )
+
+        estilo_assinatura = [
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LINEABOVE", (0, 0), (0, 0), 0.6, colors.black),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ]
+
+        if emissao["socio"]:
+            socio = emissao["socio"]
+
+            assinatura_socio = Paragraph(
+                f"<b>{escape(socio['nome'])}</b><br/>"
+                f"{escape(socio['cargo'])}<br/>"
+                f"CPF: {escape(socio['cpf'])}",
+                assinatura
+            )
+
+            assinaturas = Table(
+                [[amanda, "", assinatura_socio]],
+                colWidths=[
+                    documento.width * 0.43,
+                    documento.width * 0.14,
+                    documento.width * 0.43
+                ]
+            )
+
+            assinaturas.setStyle(
+                TableStyle(
+                    estilo_assinatura
+                    + [
+                        (
+                            "LINEABOVE",
+                            (2, 0),
+                            (2, 0),
+                            0.6,
+                            colors.black
+                        )
+                    ]
+                )
+            )
+        else:
+            assinaturas = Table(
+                [[amanda]],
+                colWidths=[documento.width * 0.43],
+                hAlign="CENTER"
+            )
+
+            assinaturas.setStyle(TableStyle(estilo_assinatura))
+
+        elementos.append(
+            KeepTogether([
+                Spacer(1, 0.6 * cm),
+                Paragraph(local_data, local),
+                Spacer(1, 1.5 * cm),
+                assinaturas
+            ])
+        )
+
+        documento.build(elementos)
+
+
+if __name__ == "__main__":
+    ctk.set_appearance_mode("light")
+    App().mainloop()
